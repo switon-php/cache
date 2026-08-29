@@ -30,7 +30,7 @@ class MockRedisPipeline
         return $this;
     }
 
-    public function exec(): array
+    public function exec(): array|false
     {
         $results = [];
         foreach ($this->commands as $command) {

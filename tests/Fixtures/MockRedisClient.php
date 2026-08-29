@@ -54,7 +54,7 @@ class MockRedisClient implements \Switon\Redis\ClientInterface
         return true;
     }
 
-    public function del(string|array $key): int
+    public function del(string|array $key): int|false
     {
         $keys = is_array($key) ? $key : [$key];
         $this->calls['del'][] = ['keys' => $keys];
@@ -70,23 +70,23 @@ class MockRedisClient implements \Switon\Redis\ClientInterface
         return $deleted;
     }
 
-    public function exists(string $key): bool
+    public function exists(string $key): int
     {
         $this->calls['exists'][] = ['key' => $key];
 
         if (!isset($this->storage[$key])) {
-            return false;
+            return 0;
         }
 
         if (isset($this->ttl[$key]) && $this->ttl[$key] < time()) {
             unset($this->storage[$key], $this->ttl[$key]);
-            return false;
+            return 0;
         }
 
-        return true;
+        return 1;
     }
 
-    public function scan(mixed &$iterator, string $pattern = '', int $count = 10): array
+    public function scan(mixed &$iterator, string $pattern = '', int $count = 10): array|false
     {
         $this->calls['scan'][] = ['iterator' => $iterator, 'pattern' => $pattern, 'count' => $count];
 

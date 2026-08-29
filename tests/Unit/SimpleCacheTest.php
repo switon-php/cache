@@ -18,6 +18,7 @@ use Switon\Caching\Tests\Fixtures\MockRedisClient;
 use Switon\Caching\Tests\TestCase;
 use Switon\Core\Json;
 use Switon\Redis\ClientInterface;
+use LogicException;
 
 /**
  * Tests SimpleCache behavior with Redis-backed storage and cache events.
@@ -46,6 +47,68 @@ class SimpleCacheTest extends TestCase
         ]);
 
         $this->cache = $this->container->get('Psr\SimpleCache\CacheInterface');
+    }
+
+    public function testExpiredWritesDeleteExistingValuesAndEmitOnlyDeletionEvents(): void
+    {
+        $this->mockRedis->storage = ['test:a' => '1', 'test:b' => '2', 'test:c' => '3', 'test:d' => '4'];
+        $this->assertTrue($this->cache->set('a', 'old', 0));
+        $this->assertTrue($this->cache->set('b', 'old', -1));
+        $values = (static function () {
+            yield 'c' => 3;
+            yield 'd' => 4;
+        })();
+        $this->assertTrue($this->cache->setMultiple($values, new DateInterval('PT0S')));
+        $this->assertSame([], $this->mockRedis->storage);
+        $this->assertArrayNotHasKey('set', $this->mockRedis->calls);
+        $this->assertArrayNotHasKey('pipeline', $this->mockRedis->calls);
+        $events = $this->eventDispatcher->getEventsByClass(CacheDeleted::class);
+        $this->assertSame([['a'], ['b'], ['c', 'd']], array_column($events, 'keys'));
+        $this->assertFalse($this->eventDispatcher->hasDispatched(CacheWritten::class));
+        $this->assertFalse($this->eventDispatcher->hasDispatched(CacheMultipleWritten::class));
+    }
+
+    public function testWriteFailuresDoNotReportSuccessOrRollBackSuccessfulItems(): void
+    {
+        $redis = new class () extends MockRedisClient {
+            public function set(string $key, string $value, null|int|DateInterval $ttl = null): bool
+            {
+                return $key !== 'test:failed' && parent::set($key, $value, $ttl);
+            }
+        };
+        $cache = $this->make(SimpleCache::class, ['prefix' => 'test:', 'redisCache' => $redis]);
+        $this->assertFalse($cache->set('failed', 1));
+        $this->assertFalse($cache->setMultiple(['ok' => 1, 'failed' => 2]));
+        $this->assertSame(['test:ok' => '1'], $redis->storage);
+        $this->assertFalse($this->eventDispatcher->hasDispatched(CacheWritten::class));
+        $this->assertFalse($this->eventDispatcher->hasDispatched(CacheMultipleWritten::class));
+    }
+
+    public function testClearDeletesOnTheScanningConnection(): void
+    {
+        $redis = new class () extends MockRedisClient {
+            public bool $dedicated = false;
+
+            public function getTransient(): static
+            {
+                $client = clone $this;
+                $client->dedicated = true;
+                return $client;
+            }
+
+            public function del(string|array $key): int
+            {
+                if (!$this->dedicated) {
+                    throw new LogicException('A second connection is unavailable');
+                }
+
+                return parent::del($key);
+            }
+        };
+        $redis->storage = ['test:a' => '1'];
+        $cache = $this->make(SimpleCache::class, ['prefix' => 'test:', 'redisCache' => $redis]);
+        $this->assertTrue($cache->clear());
+        $this->assertSame(1, $this->eventDispatcher->getLastEvent()->deletedCount);
     }
 
     protected function tearDown(): void
@@ -808,7 +871,13 @@ class SimpleCacheTest extends TestCase
         $cache->set('key1', 'value1');
 
         // Assert
-        $this->assertArrayHasKey('cache:key1', $this->mockRedis->storage, 'Cache should use default prefix "cache:"');
+        $appId = $this->container->get(\Switon\Core\AppInterface::class)->id();
+        $this->assertArrayHasKey("cache:$appId:simple:key1", $this->mockRedis->storage);
+        $this->mockRedis->storage["cache:$appId:captcha:sample"] = 'keep';
+        $this->mockRedis->storage['cache:another-app:simple:key1'] = 'keep';
+        $this->assertTrue($cache->clear());
+        $this->assertFalse($cache->has('key1'));
+        $this->assertCount(2, $this->mockRedis->storage);
     }
 
     /**
@@ -1028,9 +1097,9 @@ class SimpleCacheTest extends TestCase
     }
 
     /**
-     * Test that setMultiple() with empty traversable still executes pipeline path.
+     * Test that setMultiple() with empty traversable skips the pipeline.
      */
-    public function testSetMultipleWithEmptyTraversableStillUsesPipeline(): void
+    public function testSetMultipleWithEmptyTraversableSkipsPipeline(): void
     {
         $values = (function () {
             if (false) {
@@ -1041,13 +1110,14 @@ class SimpleCacheTest extends TestCase
         $result = $this->cache->setMultiple($values);
 
         $this->assertTrue($result);
-        $this->assertArrayHasKey('pipeline', $this->mockRedis->calls);
+        $this->assertArrayNotHasKey('pipeline', $this->mockRedis->calls);
+        $this->assertArrayNotHasKey('getTransient', $this->mockRedis->calls);
     }
 
     /**
      * Test that setMultiple() passes DateInterval TTL to all set commands.
      */
-    public function testSetMultipleWithDateIntervalTtlPassesDateIntervalToRedisSet(): void
+    public function testSetMultipleWithDateIntervalTtlPassesSecondsToRedisSet(): void
     {
         $ttl = new DateInterval('PT2M');
         $this->cache->setMultiple(['a' => 'va', 'b' => 'vb'], $ttl);

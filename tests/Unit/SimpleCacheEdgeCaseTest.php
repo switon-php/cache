@@ -5,6 +5,9 @@ declare(strict_types=1);
 namespace Switon\Caching\Tests\Unit;
 
 use DateInterval;
+use Psr\EventDispatcher\EventDispatcherInterface;
+use Switon\Caching\Event\CacheCleared;
+use Switon\Caching\Event\CacheDeleted;
 use Switon\Caching\SimpleCache;
 use Switon\Caching\Tests\Fixtures\MockRedisClient;
 use Switon\Caching\Tests\Fixtures\MockRedisPipeline;
@@ -247,7 +250,7 @@ class SimpleCacheEdgeCaseTest extends TestCase
     /**
      * Test that set() handles negative TTL.
      *
-     * Verifies that negative TTL values are handled (should expire immediately or be rejected).
+     * A negative TTL removes the existing entry.
      */
     public function testSetWithNegativeTtl(): void
     {
@@ -257,10 +260,9 @@ class SimpleCacheEdgeCaseTest extends TestCase
         $ttl = -1;
 
         // Act
-        $result = $this->cache->set($key, $value, $ttl);
-
-        // Assert
-        $this->assertTrue($result, 'set() should accept negative TTL (Redis may handle it)');
+        $this->cache->set($key, 'old');
+        $this->assertTrue($this->cache->set($key, $value, $ttl));
+        $this->assertFalse($this->cache->has($key));
     }
 
     /**
@@ -624,6 +626,109 @@ class SimpleCacheEdgeCaseTest extends TestCase
         $this->assertArrayNotHasKey('del', $client->calls);
     }
 
+    public function testGetMultipleReturnsDefaultsWhenPipelineFails(): void
+    {
+        $client = new class () extends MockRedisClient {
+            public function pipeline(): MockRedisPipeline
+            {
+                return new class ($this) extends MockRedisPipeline {
+                    public function exec(): array|false
+                    {
+                        return false;
+                    }
+                };
+            }
+        };
+        $this->cache = $this->make(SimpleCache::class, [
+            'redisCache' => $client,
+            'eventDispatcher' => $this->eventDispatcher,
+            'prefix' => 'test:',
+        ]);
+
+        $result = iterator_to_array($this->cache->getMultiple(['a', 'b'], 'default'));
+
+        $this->assertSame(['a' => 'default', 'b' => 'default'], $result);
+    }
+
+    public function testClearReturnsFalseWhenScanFails(): void
+    {
+        $client = new class () extends MockRedisClient {
+            public function scan(mixed &$iterator, string $pattern = '', int $count = 10): array|false
+            {
+                return false;
+            }
+        };
+        $this->cache = $this->make(SimpleCache::class, [
+            'redisCache' => $client,
+            'eventDispatcher' => $this->eventDispatcher,
+            'prefix' => 'test:',
+        ]);
+
+        $this->assertFalse($this->cache->clear());
+    }
+
+    public function testClearReportsDeletedCountWhenALaterDeleteFails(): void
+    {
+        $client = new class () extends MockRedisClient {
+            private int $scanCount = 0;
+            private int $deleteCount = 0;
+
+            public function scan(mixed &$iterator, string $pattern = '', int $count = 10): array|false
+            {
+                ++$this->scanCount;
+                if ($this->scanCount === 1) {
+                    $iterator = 1;
+                    return ['test:first'];
+                }
+                $iterator = 0;
+                return ['test:second'];
+            }
+
+            public function del(string|array $key): int|false
+            {
+                ++$this->deleteCount;
+                if ($this->deleteCount === 2) {
+                    return false;
+                }
+                return 1;
+            }
+        };
+        $eventDispatcher = $this->createMock(EventDispatcherInterface::class);
+        $eventDispatcher->expects($this->once())
+            ->method('dispatch')
+            ->with($this->callback(static fn (mixed $event): bool =>
+                $event instanceof CacheCleared
+                && $event->deletedCount === 1
+                && !$event->successful
+            ));
+        $cache = $this->make(SimpleCache::class, [
+            'redisCache' => $client,
+            'eventDispatcher' => $eventDispatcher,
+            'prefix' => 'test:',
+        ]);
+
+        $this->assertFalse($cache->clear());
+    }
+
+    public function testDeleteFailuresReturnFalseWithoutEvent(): void
+    {
+        $client = new class () extends MockRedisClient {
+            public function del(string|array $key): int|false
+            {
+                return false;
+            }
+        };
+        $this->cache = $this->make(SimpleCache::class, [
+            'redisCache' => $client,
+            'eventDispatcher' => $this->eventDispatcher,
+            'prefix' => 'test:',
+        ]);
+
+        $this->assertFalse($this->cache->delete('a'));
+        $this->assertFalse($this->cache->deleteMultiple(['a', 'b']));
+        $this->assertFalse($this->eventDispatcher->hasDispatched(CacheDeleted::class));
+    }
+
     /**
      * Test that getMultiple() ignores unmatched extra pipeline results safely.
      */
@@ -689,7 +794,44 @@ class SimpleCacheEdgeCaseTest extends TestCase
         $result = $this->cache->getMultiple(['k1', 'k2'], 'default');
         $resultArray = iterator_to_array($result);
 
-        $this->assertSame(['k1' => 'v1'], $resultArray);
+        $this->assertSame(['k1' => 'v1', 'k2' => 'default'], $resultArray);
+    }
+
+    public function testGetMultipleEmitsMissesForEveryKeyWhenPipelineFails(): void
+    {
+        $client = new class () extends MockRedisClient {
+            public function pipeline(): MockRedisPipeline
+            {
+                return new class ($this) extends MockRedisPipeline {
+                    public function exec(): array|false
+                    {
+                        return false;
+                    }
+                };
+            }
+        };
+        $eventDispatcher = $this->createMock(EventDispatcherInterface::class);
+        $eventDispatcher->expects($this->exactly(2))
+            ->method('dispatch')
+            ->with($this->isInstanceOf(\Switon\Caching\Event\CacheMiss::class));
+        $cache = $this->make(SimpleCache::class, [
+            'redisCache' => $client,
+            'eventDispatcher' => $eventDispatcher,
+            'prefix' => 'test:',
+        ]);
+
+        $cache->getMultiple(['a', 'b'], 'default');
+    }
+
+    public function testSubSecondDateIntervalRoundsUpInsteadOfDeleting(): void
+    {
+        $this->mockRedis->storage['test:key'] = Json::stringify('old');
+        $ttl = new DateInterval('PT0S');
+        $ttl->f = 0.4;
+
+        $this->assertTrue($this->cache->set('key', 'new', $ttl));
+        $this->assertSame('new', Json::parse($this->mockRedis->storage['test:key']));
+        $this->assertSame(1, $this->mockRedis->calls['set'][0]['ttl']);
     }
 
     /**

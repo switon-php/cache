@@ -15,7 +15,7 @@ use Switon\Core\ServiceProviderInterface;
  *
  * Road-signs:
  * - CacheInterface binds to SimpleCache
- * - config/cache.php overrides prefix and redisCache
+ * - Configure prefix and redisCache on the PSR interface in switon.yml
  * - SimpleCache emits cache lifecycle events
  *
  * @see \Psr\SimpleCache\CacheInterface

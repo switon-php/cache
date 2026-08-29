@@ -15,12 +15,15 @@ use Switon\Caching\Event\CacheMiss;
 use Switon\Caching\Event\CacheMultipleWritten;
 use Switon\Caching\Event\CacheWritten;
 use Switon\Caching\Exception\CachePrefixRequiredException;
+use Switon\Core\AppInterface;
+use Switon\Core\Attribute\AiEntry;
 use Switon\Core\Attribute\Autowired;
 use Switon\Core\Json;
 use Switon\Redis\ClientInterface;
 use Traversable;
 
 use function count;
+use function ceil;
 use function is_array;
 
 /**
@@ -28,11 +31,15 @@ use function is_array;
  *
  * Guidance: Use when you want familiar <code>CacheInterface</code> methods with Redis storage and prefix-scoped clear.
  *
+ * JSON null is a hit. Pass a unique default object to distinguish it from a miss.
+ * An explicit prefix replaces `cache:{appId}:simple:`. Bulk reads and writes use a transient pipeline.
+ *
  * Road-signs:
- * - values are stored as JSON
- * - prefix scopes reads, writes, and clear()
- * - getMultiple() / setMultiple() use transient pipeline
- * - CacheHit / CacheMiss / CacheWritten / CacheMultipleWritten / CacheDeleted / CacheCleared
+ * - prefix-scoped invalidation: clear()
+ * - pipelined reads / writes: getMultiple() / setMultiple()
+ * - read events: CacheHit / CacheMiss
+ * - write events: CacheWritten / CacheMultipleWritten
+ * - invalidation events: CacheDeleted / CacheCleared
  *
  * @see \Psr\SimpleCache\CacheInterface
  * @see \Switon\Caching\Exception\CachePrefixRequiredException
@@ -44,26 +51,40 @@ use function is_array;
  * @see \Switon\Caching\Event\CacheMultipleWritten
  * @see \Switon\Caching\Event\CacheDeleted
  */
+#[AiEntry('cache')]
 class SimpleCache implements CacheInterface
 {
     #[Autowired] protected EventDispatcherInterface $eventDispatcher;
     #[Autowired] protected ClientInterface $redisCache;
 
-    /** Cache key prefix for namespace isolation; required for <code>clear()</code>. */
-    #[Autowired] protected string $prefix = 'cache:';
+    #[Autowired] protected AppInterface $app;
+    protected string $prefix;
+
+    /** Scope the default to this application's simple cache. Explicit prefixes are used verbatim. */
+    public function __construct(?string $prefix = null)
+    {
+        $this->prefix = $prefix ?? sprintf('cache:%s:simple:', $this->app->id());
+    }
+
+    /** Return the exact namespace used by this cache instance. */
+    public function getPrefix(): string
+    {
+        return $this->prefix;
+    }
 
     /**
      * Normalize PSR-16 TTL to Redis seconds.
      *
-     * @return int|null Null means no expiration; <code>DateInterval</code> becomes whole seconds (including ≤0 — Redis rejects invalid EX)
+     * @return int|null Null means no expiration; positive intervals round up to a Redis second
      */
     protected function normalizeTtl(null|int|DateInterval $ttl): ?int
     {
         if ($ttl instanceof DateInterval) {
             $now = new DateTimeImmutable();
             $target = $now->add($ttl);
+            $seconds = (float)$target->format('U.u') - (float)$now->format('U.u');
 
-            return $target->getTimestamp() - $now->getTimestamp();
+            return $seconds > 0 ? max(1, (int)ceil($seconds)) : 0;
         }
 
         return $ttl;
@@ -89,13 +110,21 @@ class SimpleCache implements CacheInterface
     /**
      * {@inheritDoc}
      *
-     * Values are JSON-serialized before being written to Redis.
+     * Null TTL removes any previous expiry. Non-positive TTL deletes the key and
+     * emits CacheDeleted. Only a successful JSON write emits CacheWritten.
      */
     public function set(string $key, mixed $value, null|int|DateInterval $ttl = null): bool
     {
-        $result = $this->redisCache->set($this->prefix . $key, Json::stringify($value), $this->normalizeTtl($ttl));
+        $seconds = $this->normalizeTtl($ttl);
+        if ($seconds !== null && $seconds <= 0) {
+            return $this->delete($key);
+        }
+
+        if (!$this->redisCache->set($this->prefix . $key, Json::stringify($value), $seconds)) {
+            return false;
+        }
         $this->eventDispatcher->dispatch(new CacheWritten($this, $key, $value, $ttl, $this->prefix));
-        return $result;
+        return true;
     }
 
     /**
@@ -105,7 +134,9 @@ class SimpleCache implements CacheInterface
      */
     public function delete(string $key): bool
     {
-        $this->redisCache->del($this->prefix . $key);
+        if ($this->redisCache->del($this->prefix . $key) === false) {
+            return false;
+        }
         $this->eventDispatcher->dispatch(new CacheDeleted($this, [$key], $this->prefix));
         return true;
     }
@@ -113,7 +144,9 @@ class SimpleCache implements CacheInterface
     /**
      * {@inheritDoc}
      *
-     * @throws CachePrefixRequiredException When prefix is empty (prevents flushing entire Redis DB)
+     * Scan and delete keys under the literal prefix. Concurrent writes may survive the scan.
+     *
+     * @throws CachePrefixRequiredException When the prefix is empty
      */
     public function clear(): bool
     {
@@ -124,35 +157,26 @@ class SimpleCache implements CacheInterface
         // Use transient client for scan operation (required for connection pool compatibility)
         $transient = $this->redisCache->getTransient();
         $iterator = null;
-        $pattern = $this->prefix . '*';
+        $pattern = addcslashes($this->prefix, '\\*?[]') . '*';
         $deletedCount = 0;
 
-        // SCAN semantics (Redis): returns array of keys while iterating, and sets
-        // iterator to 0 when complete. Some implementations may return false or
-        // an empty array when there are no more results.
-        //
-        // This loop is written to work correctly with both the real Redis client
-        // and the MockRedisClient used in tests.
-        while (true) {
+        // SCAN may yield empty pages. Reuse its connection so a pool of one can also delete.
+        do {
             $batch = $transient->scan($iterator, $pattern, 100);
-
-            if (!is_array($batch) || $batch === []) {
-                // If iterator is finished (0 or null), we are done. Otherwise,
-                // continue scanning in case the implementation signals "no
-                // results for this iteration" but has not yet finished.
-                if ($iterator === 0 || $iterator === null) {
-                    break;
+            if (!is_array($batch)) {
+                $this->eventDispatcher->dispatch(new CacheCleared($this, $deletedCount, $this->prefix, false));
+                return false;
+            }
+            if ($batch !== []) {
+                $deleted = $transient->del($batch);
+                if ($deleted === false) {
+                    $this->eventDispatcher->dispatch(new CacheCleared($this, $deletedCount, $this->prefix, false));
+                    return false;
                 }
-                continue;
+                $deletedCount += $deleted;
             }
-
-            $deletedCount += $this->redisCache->del($batch);
-
-            // Stop if the iterator indicates completion after this batch.
-            if ($iterator === 0 || $iterator === null) {
-                break;
-            }
-        }
+        } while ($iterator !== 0 && $iterator !== '0' && $iterator !== null);
+        unset($transient);
 
         $this->eventDispatcher->dispatch(new CacheCleared($this, $deletedCount, $this->prefix));
         return true;
@@ -161,7 +185,7 @@ class SimpleCache implements CacheInterface
     /**
      * {@inheritDoc}
      *
-     * Returned values are keyed by the original requested keys.
+     * Each yielded value is a key. Results use those keys and emit one hit or miss per requested key.
      */
     public function getMultiple(iterable $keys, mixed $default = null): iterable
     {
@@ -185,11 +209,10 @@ class SimpleCache implements CacheInterface
         }
 
         $values = [];
-        foreach ($pipeline->exec() as $i => $value) {
-            $key = $keyArray[$i] ?? null;
-            if ($key === null) {
-                continue;
-            }
+        $results = $pipeline->exec();
+        unset($pipeline);
+        foreach ($keyArray as $i => $key) {
+            $value = is_array($results) && array_key_exists($i, $results) ? $results[$i] : false;
 
             if ($value === false) {
                 $values[$key] = $default;
@@ -207,26 +230,45 @@ class SimpleCache implements CacheInterface
     /**
      * {@inheritDoc}
      *
-     * Note: Always returns true; pipeline errors are not reflected in the return value.
+     * Non-positive TTL deletes the supplied keys. A failed Redis reply returns false
+     * without a batch success event. Already applied writes remain in Redis.
      *
      * @param iterable<string, mixed> $values
      */
     public function setMultiple(iterable $values, null|int|DateInterval $ttl = null): bool
     {
-        // Pipeline is connection-stateful; always use transient client for pooled safety.
-        $pipeline = $this->redisCache->getTransient()->pipeline();
+        $seconds = $this->normalizeTtl($ttl);
+        if ($seconds !== null && $seconds <= 0) {
+            $keys = [];
+            foreach ($values as $key => $value) {
+                $keys[] = (string)$key;
+            }
+
+            return $this->deleteMultiple($keys);
+        }
 
         $writtenValues = [];
         foreach ($values as $key => $value) {
-            $pipeline->set($this->prefix . $key, Json::stringify($value), $this->normalizeTtl($ttl));
             $writtenValues[$key] = $value;
         }
-
-        $pipeline->exec();
-
-        if ($writtenValues !== []) {
-            $this->eventDispatcher->dispatch(new CacheMultipleWritten($this, $writtenValues, $ttl, $this->prefix));
+        if ($writtenValues === []) {
+            return true;
         }
+
+        $pipeline = $this->redisCache->getTransient()->pipeline();
+        $queued = 0;
+        foreach ($writtenValues as $key => $value) {
+            $pipeline->set($this->prefix . $key, Json::stringify($value), $seconds);
+            ++$queued;
+        }
+
+        $results = $pipeline->exec();
+        unset($pipeline);
+        if (!is_array($results) || count($results) !== $queued || in_array(false, $results, true)) {
+            return false;
+        }
+
+        $this->eventDispatcher->dispatch(new CacheMultipleWritten($this, $writtenValues, $ttl, $this->prefix));
 
         return true;
     }
@@ -234,7 +276,7 @@ class SimpleCache implements CacheInterface
     /**
      * {@inheritDoc}
      *
-     * Note: Always returns true; individual key deletion failures are not tracked.
+     * Deleting absent keys succeeds. A Redis failure returns false without a deletion event.
      */
     public function deleteMultiple(iterable $keys): bool
     {
@@ -249,7 +291,9 @@ class SimpleCache implements CacheInterface
             return true;
         }
 
-        $this->redisCache->del($prefixedKeys);
+        if ($this->redisCache->del($prefixedKeys) === false) {
+            return false;
+        }
         $this->eventDispatcher->dispatch(new CacheDeleted($this, $rawKeys, $this->prefix));
         return true;
     }
@@ -259,6 +303,6 @@ class SimpleCache implements CacheInterface
      */
     public function has(string $key): bool
     {
-        return $this->redisCache->exists($this->prefix . $key);
+        return (bool)$this->redisCache->exists($this->prefix . $key);
     }
 }
