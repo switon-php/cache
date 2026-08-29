@@ -10,6 +10,7 @@ use Psr\SimpleCache\CacheInterface;
 use Switon\Caching\Command\CacheCommand;
 use Switon\Caching\Tests\TestCase;
 use Switon\Core\ConsoleInterface;
+use Switon\Pooling\Exception\PoolNotFoundException;
 use Switon\Redis\ClientInterface;
 use Switon\Redis\Exception\CallInPoolException;
 use RuntimeException;
@@ -31,6 +32,21 @@ class CacheCommandTest extends TestCase
         $this->cache = $this->createMock(CacheInterface::class);
         $this->redis = new FakeRedisClient();
         $this->command = $this->makeCommand(['prefix' => 'cache:']);
+    }
+
+    public function testClearActionReportsFalseAsFailure(): void
+    {
+        $this->cache->expects($this->once())->method('clear')->willReturn(false);
+        $this->console->expects($this->never())->method('writeLn');
+        $this->console->expects($this->once())->method('error')->willReturn(1);
+        $this->assertSame(1, $this->command->clearAction());
+    }
+
+    public function testListUsesTheApplicationSimpleCachePrefixByDefault(): void
+    {
+        $appId = $this->container->get(\Switon\Core\AppInterface::class)->id();
+        $this->assertSame(0, $this->makeCommand()->listAction());
+        $this->assertSame("cache:$appId:simple:*", $this->redis->pattern);
     }
 
     public function testListActionReturnsErrorWhenPrefixIsEmpty(): void
@@ -137,7 +153,7 @@ class CacheCommandTest extends TestCase
         $this->redis = new class () extends FakeRedisClient {
             public function getTransient(): static
             {
-                throw CallInPoolException::of('Method "scan" cannot be called in connection pool');
+                throw PoolNotFoundException::of('Cannot acquire from pool "default": pool not found for Switon\Redis\Client, call add() first');
             }
         };
         $command = $this->makeCommand();
@@ -152,12 +168,12 @@ class CacheCommandTest extends TestCase
         $this->assertSame(1, $code);
     }
 
-    public function testListActionReturnsFriendlyErrorWhenCallAddFirst(): void
+    public function testListActionReturnsFriendlyErrorWhenClientThrowsCallInPoolException(): void
     {
         $this->redis = new class () extends FakeRedisClient {
             public function getTransient(): static
             {
-                throw CallInPoolException::of('Method "pipeline" cannot be called in connection pool');
+                throw CallInPoolException::of('Method "scan" requires getTransient()');
             }
         };
         $command = $this->makeCommand();
@@ -170,6 +186,31 @@ class CacheCommandTest extends TestCase
         $code = $command->listAction();
 
         $this->assertSame(1, $code);
+    }
+
+    public function testListActionShowsUnknownTtlForFailedLookup(): void
+    {
+        $this->redis = new class () extends FakeRedisClient {
+            public function ttl(string $key): int|false
+            {
+                return false;
+            }
+        };
+        $this->redis->batches = [
+            [0, ['cache:a-key']],
+        ];
+        $command = $this->makeCommand(['prefix' => 'cache:']);
+
+        $this->console->expects($this->atLeast(1))->method('writeLn');
+        $this->console->expects($this->once())
+            ->method('table')
+            ->with(
+                ['KEY', 'TTL'],
+                [['a-key', 'unknown']],
+                8
+            );
+
+        $this->assertSame(0, $command->listAction(true));
     }
 
     public function testListActionContinuesAfterIntermediateEmptyBatch(): void
@@ -267,10 +308,11 @@ class FakeRedisClient implements ClientInterface
         return $this;
     }
 
-    public function ttl(string $key): int
+    public function ttl(string $key): int|false
     {
         return $this->ttlMap[$key] ?? -2;
     }
+    public string $pattern = '';
     protected int $cursor = 0;
 
     /**
@@ -278,6 +320,7 @@ class FakeRedisClient implements ClientInterface
      */
     public function scan(mixed &$iterator, string $pattern, int $count): array
     {
+        $this->pattern = $pattern;
         if (!isset($this->batches[$this->cursor])) {
             $iterator = 0;
             return [];
