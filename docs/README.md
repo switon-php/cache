@@ -42,7 +42,7 @@ bash bin/console cache:clear
 
 Use JSON-compatible arrays, strings, numbers, booleans and `null`. JSON objects decode to associative arrays. Keep domain object reconstruction in the service. Invalid JSON raises `Switon\Core\Exception\JsonException`.
 
-A stored `null`, `false`, `0` or empty string is a hit. The default passed to `get()` or `getMultiple()` is used only for missing keys. [Distinguish a cached null from a miss](../README.md) without calling `has()` first.
+A stored `null`, `false`, `0` or empty string is a hit. A missing key returns the supplied default. In `getMultiple()`, a missing pipeline reply also returns the default for that key. If `exec()` returns `false`, every key gets the default. [Distinguish a cached null from a miss](../README.md) without calling `has()` first.
 
 ## What happens when the TTL changes? {#size-and-ttl}
 

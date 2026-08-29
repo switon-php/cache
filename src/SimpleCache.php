@@ -27,11 +27,10 @@ use function ceil;
 use function is_array;
 
 /**
- * Redis-backed cache using the <code>CacheInterface</code> API with Switon key and value behavior.
+ * Redis-backed cache with JSON values and prefix-scoped invalidation.
  *
- * Guidance: Use when you want familiar <code>CacheInterface</code> methods with Redis storage and prefix-scoped clear.
- *
- * JSON null is a hit. Pass a unique default object to distinguish it from a miss.
+ * JSON objects decode to associative arrays. Stored `null` and `false` are hits.
+ * Pass a unique default object to distinguish a cached null from a miss.
  * An explicit prefix replaces `cache:{appId}:simple:`. Bulk reads and writes use a transient pipeline.
  *
  * Road-signs:
@@ -93,7 +92,8 @@ class SimpleCache implements CacheInterface
     /**
      * {@inheritDoc}
      *
-     * Misses dispatch <code>CacheMiss</code> with the caller default; hits dispatch <code>CacheHit</code> with the deserialized value.
+     * A Redis `false` reply returns `$default` and emits `CacheMiss`.
+     * Invalid JSON throws before a hit event can be emitted.
      */
     public function get(string $key, mixed $default = null): mixed
     {
@@ -185,7 +185,9 @@ class SimpleCache implements CacheInterface
     /**
      * {@inheritDoc}
      *
-     * Each yielded value is a key. Results use those keys and emit one hit or miss per requested key.
+     * Each yielded value is a key. Repeated keys share one result entry but emit separate events.
+     * Missing or false pipeline replies count as misses. If `exec()` returns false,
+     * every key receives `$default`. Redis and JSON exceptions propagate.
      */
     public function getMultiple(iterable $keys, mixed $default = null): iterable
     {
