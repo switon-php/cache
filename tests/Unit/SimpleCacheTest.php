@@ -578,6 +578,20 @@ class SimpleCacheTest extends TestCase
         $cache->clear();
     }
 
+    public function testSingleAndBulkReadsDistinguishStoredNullAndFalseFromMisses(): void
+    {
+        $this->cache->setMultiple(['a' => null, 'b' => false]);
+
+        $this->assertTrue($this->cache->has('a'));
+        $this->assertTrue($this->cache->has('b'));
+        $this->assertFalse($this->cache->has('c'));
+        $expected = ['a' => null, 'b' => false, 'c' => 'missing'];
+        foreach ($expected as $key => $value) {
+            $this->assertSame($value, $this->cache->get($key, 'missing'));
+        }
+        $this->assertSame($expected, iterator_to_array($this->cache->getMultiple(['a', 'b', 'c'], 'missing')));
+    }
+
     /**
      * Test that getMultiple() retrieves multiple values.
      *
