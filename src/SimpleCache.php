@@ -27,7 +27,7 @@ use function ceil;
 use function is_array;
 
 /**
- * Redis-backed cache with JSON values and prefix-scoped invalidation.
+ * Redis-backed PSR-16 cache with JSON values and prefix-scoped cache invalidation.
  *
  * JSON objects decode to associative arrays. Stored `null` and `false` are hits.
  * Pass a unique default object to distinguish a cached null from a miss.
@@ -40,6 +40,9 @@ use function is_array;
  * - write events: CacheWritten / CacheMultipleWritten
  * - invalidation events: CacheDeleted / CacheCleared
  *
+ * @see \Switon\Caching\ServiceProvider Default PSR-16 binding
+ * @see \Switon\Testing\Mock\MockCache In-memory PSR-16 test double
+ * @see \Switon\HttpCache\Attribute\PageCache Cache public GET responses
  * @see \Psr\SimpleCache\CacheInterface
  * @see \Switon\Caching\Exception\CachePrefixRequiredException
  * @see \Switon\Redis\ClientInterface
