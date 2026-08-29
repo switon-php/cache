@@ -1,77 +1,21 @@
 # Cache FAQ {#cache-faq}
 
-Short answers for setup, configuration, and operational issues.
+### Why is a newly created product still missing? {#negative-cache}
 
-> **Prerequisites:** [Cache Package](README.md)
+An earlier lookup may have cached `null`. Delete the same lookup key after the create commits. If results depend on tenant or locale, include those dimensions in both the lookup and invalidation keys.
 
-## Getting Started {#getting-started}
+### Why does cache:list show different entries from my service? {#cli}
 
-### How do I add caching to my code? {#add-caching}
+`cache:list` reads the namespace from the injected `SimpleCache`, while the Redis client supplies the scan connection. `cache:clear` calls that same cache instance. If a custom `CacheInterface` is injected, the command's explicit `prefix` is used for listing. [Configuration example](README.md#quick-start)
 
-Inject `Psr\SimpleCache\CacheInterface` and implement cache-aside. See [Quick Start](README.md#quick-start).
+### Why did a temporary entry become permanent? {#ttl}
 
-### Why does `get()` return arrays instead of objects? {#json-values}
+A later `set($key, $value)` replaces the previous expiry. Supply the duration again when refreshing the entry. A zero duration deletes it.
 
-Values are JSON-encoded before storage; reads decode to **arrays**, **scalars**, or **`null`**. Hydrate PHP objects explicitly when required.
+### Why did an object come back as an array? {#json}
 
-### Can the cache persist `null`? {#cache-null}
+The Redis adapter decodes JSON objects as associative arrays. Cache the data needed to rebuild the object. For a JSON parse error, check whether another writer uses the same prefix with a different encoding.
 
-Yes. Use a **distinct miss marker** when `null` is also a legitimate cached outcome.
+### Should I use Cache, HTTP Cache or Redis? {#layers}
 
-### What characters are acceptable in keys? {#key-characters}
-
-Redis-style separators such as `user:123` or `config:v2:app` match Switon defaults. Narrow the alphabet when you share keys with backends that disallow certain bytes.
-
-### How do I set TTL? {#size-and-ttl}
-
-Pass an **`int`** (seconds), a **`DateInterval`**, or **`null`** for no expiry.
-
-## Configuration {#configuration}
-
-### Where do I configure the cache? {#configure}
-
-Set bindings under `Psr\SimpleCache\CacheInterface` in `switon.yml`. The primary isolation knob is **`prefix`** (defaults to `cache:`). If needed, `redisCache` can point one cache instance at a named Redis client.
-
-### Why does `clear()` throw when the prefix is empty? {#prefix-required}
-
-Without a prefix constraint, `clear()` could wipe **unrelated Redis keys**. The package fails fast instead.
-
-`cache:list` applies the identical rule.
-
-### Can I expose multiple caches? {#multiple-instances}
-
-Yes — use `Switon\Di\Factory` aliases or duplicate bindings with distinct prefixes. You can also combine that with `redisCache: '#name'` when one cache should use a non-default Redis client.
-
-## Operations {#operations}
-
-### How do I shrink Redis chatter? {#batch}
-
-Prefer **`getMultiple` / `setMultiple` / `deleteMultiple`** when you already iterate multiple keys.
-
-### Should I guard with `has()` before `get()`? {#has-before-get}
-
-No. Combine **miss markers** or rely on **`get`** defaults to avoid doubling round trips.
-
-### How do I inspect prefixes from CLI? {#cli}
-
-Run `cache:list` and `cache:clear`. Prefixes must match runtime configuration (`cache:` vs custom).
-
-## Troubleshooting {#troubleshooting}
-
-### What should I do when Redis or decoding fails? {#error-handling}
-
-Treat cache as an **optimization**. Catch `\Throwable` around cache touches and fall back to the authoritative datastore.
-
-Broken JSON surfaces as parse errors rather than benign misses — handle explicitly.
-
-Redis connectivity errors differ from malformed payloads.
-
-Both `clear()` (`CachePrefixRequiredException`) and **`cache:list`** reject empty prefixes for safety.
-
-### `get()` returns `null`, but data should exist {#cache-miss}
-
-Use miss markers unless you deliberately accept `null` as “empty cache” signal.
-
-### How do I unit test cache usage? {#testing}
-
-Replace `CacheInterface` with test doubles locally, or run integration tests against a disposable Redis dataset.
+Use Cache for reusable service results, HTTP Cache for complete responses, and the Redis client for operations such as incrementing a counter. Keep their key namespaces separate.

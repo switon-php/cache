@@ -1,63 +1,29 @@
-# Design Rationale {#design-rationale}
+# Cache design {#design-rationale}
 
-`switon/cache` standardizes **one opinionated Redis-backed** cache boundary for Switon HTTP and worker apps.
+## Why does a missing product deserve a cache entry? {#misses}
 
-## See also {#see-also}
+A database lookup can finish successfully with no row. Repeating that query on every request wastes work. The [product example](../README.md) caches absence briefly and invalidates it when the product is created.
 
-- [Cache Package](README.md) — usage, configuration, and operations
-- [FAQ](faq.md#cache-faq) — common questions and troubleshooting
+Redis returns a missing-key marker for an absent entry. Stored JSON `null` and `false` are strings until decoded, so the cache can distinguish all three outcomes. A unique default object makes that distinction visible in a single read. Separate `has()` and `get()` calls add a round trip and the key can expire between them.
 
----
+## Why keep one Redis connection? {#connections}
 
-## Core Problem {#core-problem}
+A pipeline queues commands on a specific connection. Batch reads and writes hold a transient client through `exec()` and release it before notifying listeners. This lets a listener borrow a connection even in a pool of one.
 
-Cache integrations usually drift toward:
+Clearing also needs a dedicated client. Each scan page is deleted on that same connection, including a final nonempty page with cursor zero. An empty intermediate page can still have a live cursor. Concurrent writes may survive a clear. A pipeline or scan does not provide transaction isolation.
 
-- **Inconsistent keys** across modules
-- **Opaque binary blobs**
-- **`clear()`** that endangers unrelated tenants in shared Redis
-- Sprinkle of custom helpers duplicating TTL logic
+## Which events describe the result? {#events}
 
-This package trims the defaults to predictable behavior.
+Events live in `Switon\Caching\Event`. Keys and prefixes are carried separately.
 
-## Primary Goal {#primary-goal}
+| Operation | Event |
+| --- | --- |
+| Single or batch read | `CacheHit` with the decoded value or `CacheMiss` with the caller's default for every requested key, including missing pipeline replies |
+| Successful single write | `CacheWritten` with the original value and TTL argument |
+| Successful nonempty batch write | One `CacheMultipleWritten` with the key/value map and original TTL argument |
+| Successful deletion, including a non-positive TTL | `CacheDeleted` with requested keys, even when already absent |
+| Clear | `CacheCleared` with the number Redis actually deleted and `successful` set to `true` on completion or `false` after a partial failure |
 
-Optimize for mainstream **application-layer** caching:
+A failed write reply suppresses the success event. A failed batch read returns the caller default for every requested key and emits `CacheMiss` for each one. A failed scan or delete returns `false` and emits `CacheCleared` with the count already deleted and `successful` set to `false`. An earlier successful item in that batch can still be present. A listener runs after the Redis operation, so an exception from a listener cannot undo it.
 
-- **Familiar:** `Psr\SimpleCache` methods
-- **Readable keys:** Redis-style naming
-- **Inspectable:** JSON payloads
-- **Scoped cleanup:** non-empty prefixes
-
-- **Benefit:** most services share one canonical contract (`CacheInterface`).
-- **Cost:** multi-backend neutrality and opaque PHP serialization are intentionally **not** first-class defaults.
-
-## Core Choice {#core-choice}
-
-Expose **`Psr\SimpleCache\CacheInterface`** wired to **`Switon\Caching\SimpleCache`**.
-
-- **API surface:** `get`, `set`, `delete`, plus batch primitives
-- **Keys:** ergonomic strings tuned for Redis
-- **Payloads:** stored as JSON fragments
-- **Observability:** hit/miss/write/delete/clear events for listeners
-
-## Trade-Off {#trade-off}
-
-Prefer **JSON persistence** instead of PHP’s native serialization.
-
-- **Benefit:** human-readable payloads and simpler cross-runtime sharing.
-- **Cost:** hydrate objects manually after reads.
-
-## Safety Boundary {#safety-boundary}
-
-`clear()` and CLI helpers require **`prefix !== ''`**.
-
-- **Benefit:** prevents accidental nukes inside shared Redis clusters.
-- **Cost:** callers must consciously configure prefixes; empty setups fail loudly.
-
-## Why Redis {#why-redis}
-
-Redis offers pooled connections, TTLs, batch primitives, and key scanning suitable for prefixes.
-
-- **Benefit:** small codebase, recognizable ops playbook.
-- **Cost:** portability beyond Redis-compatible backends is upstream’s concern.
+[Usage and configuration](README.md) · [Troubleshooting](faq.md)

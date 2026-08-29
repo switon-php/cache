@@ -1,182 +1,34 @@
 # Cache Package {#cache-package}
 
-`switon/cache` provides Switon apps with **one Redis-backed** `Psr\SimpleCache\CacheInterface`: readable keys, JSON values, prefix-scoped `clear()`, and typed miss handling.
+## How do I connect a service? {#quick-start}
 
-**Key features:**
+Install `switon/cache`. `Switon\Caching\ServiceProvider` registers `Switon\Caching\SimpleCache` for `Psr\SimpleCache\CacheInterface`. Inject the interface as shown in the [product lookup example](../README.md). The examples here use `$cache` for that injected service.
 
-- **Standard contract:** inject `Psr\SimpleCache\CacheInterface` and call normal PSR-16 methods.
-- **Redis-friendly keys:** names such as `user:123` and `config:v2:app` stay readable.
-- **Interoperable values:** writes are stored as JSON for inspection and sharing across processes.
-- **Automatic encoding:** arrays and scalars serialize without manual `json_encode` / `decode` at call sites.
-- **Safe cleanup:** `clear()` requires a **non-empty prefix** so shared Redis namespaces stay isolated.
-- **Batch APIs:** `getMultiple()`, `setMultiple()`, and `deleteMultiple()` for multi-key workloads.
-- **Events:** `CacheHit`, `CacheMiss`, `CacheWritten`, `CacheMultipleWritten`, `CacheDeleted`, and `CacheCleared` fire on matching operations.
-
-## Installation {#installation}
-
-**Requirements:** PHP 8.3+, `ext-redis`
-
-```bash
-composer require switon/cache
-```
-
-## Quick Start {#quick-start}
-
-Inject `Psr\SimpleCache\CacheInterface` and follow a **cache-aside** flow.
-
-```php
-namespace App\Service;
-
-use stdClass;
-use Psr\SimpleCache\CacheInterface;
-use Switon\Core\Attribute\Autowired;
-
-class ProductService
-{
-    #[Autowired] protected CacheInterface $cache;
-
-    public function getFeatured(): array
-    {
-        $miss = new stdClass();
-        $products = $this->cache->get('featured_products', $miss);
-
-        if ($products === $miss) {
-            $products = $this->loadFeaturedProducts();
-            $this->cache->set('featured_products', $products, 1800);
-        }
-
-        return $products;
-    }
-}
-```
-
-- Use a **custom miss marker** when a cached **`null`** is valid.
-- If `null` is never cached on that path, a plain `get()` check is acceptable.
-
-## Core Concepts {#core-concepts}
-
-### Keys {#keys}
-
-Keep **stable**, app-owned key strings and JSON-friendly payloads.
-
-- Keys such as `user:123` and `config:v2:app` match typical Redis conventions.
-- Reads deserialize to arrays, scalars, or `null`.
-- Recreate rich domain objects in application code when you need PHP types.
-
-### Values {#values}
-
-Every stored value passes through JSON encoding before Redis.
-
-- Other services can read entries without PHP-specific serialization.
-- Application code passes native arrays and scalars only.
-
-### Misses {#misses}
-
-Choose a sentinel object whenever **`null`** is indistinguishable from an unset key.
-
-```php
-$miss = new \stdClass();
-$value = $cache->get($key, $miss);
-
-if ($value === $miss) {
-    // load and set
-}
-```
-
-### TTL {#size-and-ttl}
-
-`set()` accepts **seconds**, a **`DateInterval`**, or **`null`** (no TTL).
-
-### Prefixes {#prefixes}
-
-- Default prefix: `cache:`.
-- `clear()` deletes only keys matching the configured prefix, isolating unrelated Redis databases.
-
-## Configuration {#configuration}
-
-By default `Psr\SimpleCache\CacheInterface` binds to `Switon\Caching\SimpleCache`.
-
-Add configuration only for a **custom prefix**, a **different Redis client**, or **multiple cache namespaces**.
-
-### Basic Configuration {#basic-configuration}
+With an existing Switon Redis client, the default cache needs no additional options. For a dedicated client, configure it on the cache. The listing command takes its namespace from the injected `SimpleCache`.
 
 ```yaml
 # switon.yml
-Psr\SimpleCache\CacheInterface:
-  prefix: 'myapp:'
-```
-
-### Multiple Instances {#multiple-instances}
-
-Use `Switon\Di\Factory` when you need parallel namespaces:
-
-```yaml
-# switon.yml
-Psr\SimpleCache\CacheInterface:
+Switon\Redis\ClientInterface:
   class: Switon\Di\Factory
   default:
-    class: Switon\Caching\SimpleCache
-    prefix: 'cache:'
-  users:
-    class: Switon\Caching\SimpleCache
-    prefix: 'users:'
-```
+    uri: ${REDIS_URL}
+  cache:
+    uri: ${CACHE_REDIS_URL}
 
-Inject the alias that matches your property name, for example `#[Autowired] protected CacheInterface $users;`
-
-If one cache instance should use a different Redis client, point its `redisCache` slot at that named client:
-
-```yaml
-# switon.yml
 Psr\SimpleCache\CacheInterface:
-  class: Switon\Di\Factory
-  default:
-    class: Switon\Caching\SimpleCache
-    prefix: 'cache:'
-  pageCache:
-    class: Switon\Caching\SimpleCache
-    prefix: 'page:'
-    redisCache: '#pageCache'
+  prefix: 'shop:products:'
+  redisCache: '#cache'
+
+Switon\Caching\Command\CacheCommand:
+  prefix: 'shop:products:'
+  redisCache: '#cache'
 ```
 
-```php
-use Psr\SimpleCache\CacheInterface;
-use Switon\Core\Attribute\Autowired;
+## Which keys does clear remove? {#prefixes}
 
-class UserCacheWarmer
-{
-    #[Autowired] protected CacheInterface $users;
-}
-```
+The default Redis key is `cache:{appId}:simple:{key}`. Applications sharing a Redis database need distinct application IDs or distinct explicit prefixes. A custom prefix replaces the entire default, including separators. Use a dedicated namespace, since clearing includes **every** matching key.
 
-### Option Discovery {#option-discovery}
-
-Run:
-
-```bash
-bash bin/console config:options 'Psr\SimpleCache\CacheInterface'
-```
-
-## Operations {#operations}
-
-### Batch Operations {#batch-operations}
-
-Use batch helpers when keys are already grouped:
-
-```php
-$users = $cache->getMultiple(['user:1', 'user:2']);
-
-$cache->setMultiple([
-    'user:1' => ['id' => 1],
-    'user:2' => ['id' => 2],
-], 3600);
-
-$cache->deleteMultiple(['user:1', 'user:2']);
-```
-
-### CLI Commands {#cli-commands}
-
-Inspect or prune by prefix:
+**Upgrading from `cache:`** — the new default starts cold. Old keys with an expiry age out. Identify any permanent entries by ownership before removing them. Avoid clearing the old shared prefix wholesale. Other components such as Captcha, Session and Throttle also use keys starting with `cache:`. Explicitly configured prefixes are unchanged.
 
 ```bash
 bash bin/console cache:list
@@ -184,16 +36,33 @@ bash bin/console cache:list --showTtl
 bash bin/console cache:clear
 ```
 
-## Keep in Mind {#keep-in-mind}
+`cache:list` scans the command's Redis client and uses the injected `SimpleCache` prefix for display. `cache:clear` calls the same injected cache's `clear()`, so listing and clearing share one namespace. An empty prefix prevents listing and clearing.
 
-- Never call `clear()` with an **empty prefix**; unrelated keys could be deleted.
-- `cache:list` enforces the same non-empty-prefix rule.
-- `get()` returns **decoded arrays or scalars**, not arbitrary PHP objects.
-- Corrupted JSON raises a **parse error**, not a silent miss.
-- `has()` followed by `get()` costs **two** Redis operations in the hot path.
-- Treat `clear()` as **namespace cleanup**, not a global atomic purge.
+## What can I store? {#values}
 
-## Next {#next}
+Use JSON-compatible arrays, strings, numbers, booleans and `null`. JSON objects decode to associative arrays. Keep domain object reconstruction in the service. Invalid JSON raises `Switon\Core\Exception\JsonException`.
 
-- **Operational questions:** [FAQ](faq.md#cache-faq)
-- **Trade-offs:** [Design Rationale](design.md#design-rationale)
+A stored `null`, `false`, `0` or empty string is a hit. The default passed to `get()` or `getMultiple()` is used only for missing keys. [Distinguish a cached null from a miss](../README.md) without calling `has()` first.
+
+## What happens when the TTL changes? {#size-and-ttl}
+
+| TTL supplied to `set()` or `setMultiple()` | Effect |
+| --- | --- |
+| Omitted or `null` | Write without expiry, removing any previous TTL |
+| Positive integer | Expire after that many seconds |
+| `new \DateInterval('PT5M')` | Convert to whole seconds at write time, once per batch |
+| Zero or negative duration | Delete the affected keys, including any previous values |
+
+## How do I load several products? {#multiple}
+
+```php
+$cache->setMultiple(['product.42' => ['name' => 'Tea'], 'product.43' => null], 300);
+$miss = new \stdClass();
+$products = $cache->getMultiple(['product.42', 'product.43', 'product.44'], $miss);
+// On a fresh namespace, 43 is a cached null and 44 returns the same $miss object.
+$cache->deleteMultiple(['product.42', 'product.43']);
+```
+
+Read and delete iterables yield keys. Write iterables yield key/value pairs. The returned map uses the requested keys. Check the boolean result of writes when refreshing the cache matters. A batch can return `false` after some writes succeeded. Redis and JSON exceptions can also propagate.
+
+[Events and connection handling](design.md) · [Troubleshooting](faq.md)

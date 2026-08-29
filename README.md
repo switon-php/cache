@@ -2,48 +2,53 @@
 
 [![CI](https://img.shields.io/github/actions/workflow/status/switon-php/cache/ci.yml?branch=main&label=CI)](https://github.com/switon-php/cache/actions/workflows/ci.yml) [![PHP 8.3+](https://img.shields.io/badge/PHP-8.3%2B-777BB4)](https://www.php.net/)
 
-Switon's PSR-16 Redis cache for batch reads and writes, prefix-scoped clearing, and cache lifecycle events.
+How do you cache “no product found” without querying the database again on every request?
 
-## Highlights
-
-- **PSR-16 cache:** `CacheInterface` is the main cache contract.
-- **Redis-backed storage:** `SimpleCache` stores values in Redis with prefix-scoped access.
-- **Batch reads and writes:** read or write multiple keys in one call.
-- **Safe clearing:** `clear()` requires a prefix so it does not wipe unrelated keys.
-- **Lifecycle visibility:** `CacheHit`, `CacheMiss`, and related lifecycle events can be observed.
-
-## Installation
+Switon’s Redis implementation of `Psr\SimpleCache\CacheInterface` treats a stored `null` as a hit. Pass a unique object as the default to identify a miss in one read.
 
 ```bash
 composer require switon/cache
 ```
 
-## Quick Start
+## Cache a lookup, including an empty result
 
 ```php
 use Psr\SimpleCache\CacheInterface;
 use Switon\Core\Attribute\Autowired;
 
-class ProductService
+final class ProductCache
 {
     #[Autowired] protected CacheInterface $cache;
 
-    public function getFeatured(): array
+    /**
+     * @param callable(int): (array<string, mixed>|null) $load
+     * @return array<string, mixed>|null
+     */
+    public function find(int $id, callable $load): ?array
     {
+        $key = "product.$id";
         $miss = new \stdClass();
-        $products = $this->cache->get('featured_products', $miss);
-
-        if ($products === $miss) {
-            $products = $this->loadFeaturedProducts();
-            $this->cache->set('featured_products', $products, 1800);
+        $value = $this->cache->get($key, $miss);
+        if ($value === $miss) {
+            $value = $load($id);
+            $this->cache->set($key, $value, $value === null ? 30 : 600);
         }
 
-        return $products;
+        return $value;
+    }
+
+    public function invalidate(int $id): void
+    {
+        $this->cache->delete("product.$id");
     }
 }
 ```
 
-Docs: https://github.com/switon-php/cache/blob/main/docs/README.md
+Call `invalidate()` after a successful create, update or delete. Creating a product can make an earlier “not found” result stale too.
+
+Configure Redis and load `Switon\Caching\ServiceProvider`. The default prefix is `cache:{appId}:simple:`. [Read the upgrade note](docs/README.md#prefixes) if your deployment used the former `cache:` default.
+
+[Setup and batch operations](docs/README.md) · [Design decisions](docs/design.md) · [Troubleshooting](docs/faq.md)
 
 ## License
 
