@@ -696,7 +696,8 @@ class SimpleCacheEdgeCaseTest extends TestCase
         $eventDispatcher = $this->createMock(EventDispatcherInterface::class);
         $eventDispatcher->expects($this->once())
             ->method('dispatch')
-            ->with($this->callback(static fn (mixed $event): bool =>
+            ->with($this->callback(
+                static fn (mixed $event): bool =>
                 $event instanceof CacheCleared
                 && $event->deletedCount === 1
                 && !$event->successful
